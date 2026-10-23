@@ -14,6 +14,7 @@ import (
 	"embed"
 	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"net/http"
@@ -22,6 +23,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"text/template"
+	"time"
 
 	"github.com/joho/godotenv"
 
@@ -107,8 +109,11 @@ func renderFactory(p mathgen.Product, m mathgen.OutputMode) func(http.ResponseWr
 }
 
 type statsT struct {
-	Concurrent int32 `json:"concurrent"`
-	Completed  int32 `json:"completed"`
+	Concurrent  int32 `json:"concurrent"`
+	Completed   int32 `json:"completed"`
+	CacheHits   int64 `json:"cache_hits"`
+	CacheMisses int64 `json:"cache_misses"`
+	CacheEvicts int64 `json:"cache_evictions"`
 }
 
 func doStats(w http.ResponseWriter, r *http.Request) {
@@ -119,9 +124,13 @@ func doStats(w http.ResponseWriter, r *http.Request) {
 	case "completed":
 		writePlaintext(strconv.FormatInt(int64(completedRenderCount.Load()), 10), w)
 	case "":
+		hits, misses, evicts := mathgen.GeneratorCacheStats()
 		st := statsT{
-			Concurrent: concurrentRenderCount.Load(),
-			Completed:  completedRenderCount.Load(),
+			Concurrent:  concurrentRenderCount.Load(),
+			Completed:   completedRenderCount.Load(),
+			CacheHits:   hits,
+			CacheMisses: misses,
+			CacheEvicts: evicts,
 		}
 		writeJson(st, w)
 	default:
@@ -129,7 +138,35 @@ func doStats(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// ttlFlag is a flag.Value that records whether the duration was explicitly set,
+// so an explicit 0 (disable eviction) is distinguishable from unset (use the
+// mathgen default of 5m).
+type ttlFlag struct {
+	value time.Duration
+	set   bool
+}
+
+func (f *ttlFlag) Set(s string) error {
+	d, err := time.ParseDuration(s)
+	if err != nil {
+		return err
+	}
+	f.value = d
+	f.set = true
+	return nil
+}
+
+func (f *ttlFlag) String() string { return f.value.String() }
+
 func main() {
+	var generatorCacheTTL ttlFlag
+	flag.Var(&generatorCacheTTL, "generator-cache-ttl",
+		`how long a parsed Generator may go unread before the reaper evicts it
+(default 5m; 0 disables time-based eviction)`)
+	flag.Parse()
+	if generatorCacheTTL.set {
+		mathgen.GeneratorCacheTTL = generatorCacheTTL.value
+	}
 	godotenv.Load()
 	if envRatelimit := os.Getenv("RATE_LIMIT"); envRatelimit != "" {
 		if rateLimit_, e := strconv.ParseInt(envRatelimit, 10, 31); e != nil {

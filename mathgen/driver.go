@@ -24,7 +24,9 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"text/template"
+	"time"
 )
 
 type OutputMode int
@@ -74,18 +76,80 @@ const (
 	Book
 )
 
-// lazy load products as necessary with once as our guard
-type productEntry struct {
-	once      sync.Once
-	generator *Generator
+// generatorCache caches parsed Generators keyed by Product. Each entry carries a
+// "last read" timestamp; a background reaper goroutine evicts entries idle longer
+// than GeneratorCacheTTL, dropping their reference so the parsed rules and
+// compiled regexp become GC-eligible instead of being pinned forever (the
+// previous sync.Once behavior).
+type generatorCache struct {
+	mu     sync.RWMutex
+	items  map[Product]*cacheEntry
+	ttl    time.Duration
+	hits   atomic.Int64
+	misses atomic.Int64
+	evicts atomic.Int64
+}
+
+type cacheEntry struct {
+	product Product
+	gen     *Generator
+	lastUse time.Time // read timestamp; updated on every cache hit
+}
+
+func newGeneratorCache(ttl time.Duration) *generatorCache {
+	return &generatorCache{
+		items: make(map[Product]*cacheEntry),
+		ttl:   ttl,
+	}
+}
+
+func (c *generatorCache) get(p Product, build func() *Generator) *Generator {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if entry, ok := c.items[p]; ok {
+		entry.lastUse = time.Now()
+		c.hits.Add(1)
+		return entry.gen
+	}
+	c.misses.Add(1)
+	gen := build()
+	c.items[p] = &cacheEntry{product: p, gen: gen, lastUse: time.Now()}
+	return gen
+}
+
+// reap runs forever, evicting entries idle longer than ttl every interval.
+// Entries idle longer than ttl have their reference dropped so the parsed rules
+// and compiled regexp become GC-eligible.
+func (c *generatorCache) reap(interval time.Duration) {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for range ticker.C {
+		c.mu.Lock()
+		now := time.Now()
+		for p, entry := range c.items {
+			if now.Sub(entry.lastUse) > c.ttl {
+				delete(c.items, p)
+				c.evicts.Add(1)
+			}
+		}
+		c.mu.Unlock()
+	}
 }
 
 var (
-	productGen = map[Product]*productEntry{
-		Blurb:   new(productEntry),
-		Article: new(productEntry),
-		Book:    new(productEntry),
-	}
+	// GeneratorCacheTTL is how long a parsed Generator may go unread before the
+	// reaper evicts it, making its parsed rules/compiled regexp GC-eligible.
+	// Configure before the first getGenerator call; the value is read once at
+	// cache creation. 0 disables time-based eviction (pre-LRU pin-forever behavior).
+	GeneratorCacheTTL = 5 * time.Minute
+
+	// GeneratorCacheReapInterval is how often the reaper goroutine scans for
+	// idle entries to evict.
+	GeneratorCacheReapInterval = 1 * time.Minute
+
+	productCacheOnce sync.Once
+	productCache     *generatorCache
+
 	productStr = map[Product]string{
 		Blurb:   "blurb",
 		Article: "article",
@@ -112,8 +176,20 @@ const (
 	engineError               driverError = "engine error; check logs"
 )
 
+func productCacheInstance() *generatorCache {
+	productCacheOnce.Do(func() {
+		productCache = newGeneratorCache(GeneratorCacheTTL)
+		go productCache.reap(GeneratorCacheReapInterval)
+	})
+	return productCache
+}
+
+// getGenerator lazily builds (and caches) the Generator for product p.
+// On a cache miss the generator is rebuilt; on a hit the cached instance is
+// returned and its read timestamp refreshed. The cached *Generator is
+// read-only after construction, so it is safe to share across callers.
 func getGenerator(l *slog.Logger, v Verbosity, fs fs.FS, p Product) *Generator {
-	productGen[p].once.Do(func() {
+	gen := productCacheInstance().get(p, func() *Generator {
 		b := NewGeneratorBuilder()
 		if l != nil {
 			b.Log = l
@@ -122,10 +198,15 @@ func getGenerator(l *slog.Logger, v Verbosity, fs fs.FS, p Product) *Generator {
 		b.AddBibtexPlaceholder = p != Blurb
 		b.FS = fs
 		b.InputFilename = "sci" + productStr[p] + ".in"
-		g := b.Build()
-		productGen[p].generator = g
+		return b.Build()
 	})
-	return productGen[p].generator
+	return gen
+}
+
+// GeneratorCacheStats returns cache hits, misses, and evictions since creation.
+func GeneratorCacheStats() (hits, misses, evictions int64) {
+	c := productCacheInstance()
+	return c.hits.Load(), c.misses.Load(), c.evicts.Load()
 }
 
 // flag interface for Product
