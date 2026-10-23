@@ -15,10 +15,10 @@ import (
 	"strings"
 )
 
-type regex struct { *regexp.Regexp }
+type regex struct{ *regexp.Regexp }
 
 func mustCompileRegex(expr string) *regex {
-	return &regex { regexp.MustCompile(expr) }
+	return &regex{regexp.MustCompile(expr)}
 }
 
 /*

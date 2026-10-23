@@ -25,7 +25,7 @@ type osFileOpener struct {
 
 func newOsFilereader(aux []string) *osFileOpener {
 	dirs := []string{mustGetWd()}
-	return &osFileOpener{dirs: append(dirs, aux...),}
+	return &osFileOpener{dirs: append(dirs, aux...)}
 }
 
 func (o *osFileOpener) Open(name string) (fs.File, error) {
@@ -42,5 +42,3 @@ func (o *osFileOpener) Open(name string) (fs.File, error) {
 	}
 	return nil, fs.ErrNotExist
 }
-
-
