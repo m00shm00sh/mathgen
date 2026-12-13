@@ -67,6 +67,13 @@ Use envar RATE_LIMIT to set rate limit so there's not 9000 concurrent pdflatex p
 
 Then visit http://127.0.0.1:8080/article.pdf . Use query-params author and seed to specify author(s) and seed.
 
+`/stats` returns JSON counters plus per-product render latency percentiles
+(p50/p99, in milliseconds, over the last 1024 samples). Windowing is by sample
+count, not time. Samples are split into `warm` (parsed generator already cached)
+and `cold` (generator built during the request); `cold_build` reports just the
+generator initialization time on cold samples. Warm timings still include TeX
+Live's own filesystem-caching effects, which are outside Mathgen's control.
+
 Examples
 ========
 
@@ -121,6 +128,9 @@ A quick road map to the files in the source distribution:
     - `OutputMode`: output mode
     - `Seed`: seed; leave as zero to use default run-time generated value
     - `Authors`: list of authors; leave as nil to use default random-generated name
+    - `CacheHit`, `GeneratorBuildTime`: set by `GenerateOutput` to report
+      whether the parsed generator came from the cache and how long building it
+      took on a miss
   - `NewDriver`: create new Driver
   - `(*Driver) SetVerbosity`: set verbosity level
   - `(*Driver) GenerateOutput`: produce output, returning Reader and last error
@@ -140,6 +150,8 @@ A quick road map to the files in the source distribution:
   - `(*Generator) Seed`: get the seed value in use
   - `(*Generator) GenerateString`: generate string given start token
   - `(*Generator) GenerateText` generate string with start token `START`
+- mathgen/latency/latency.go: bounded latency sample windows and percentile
+  summaries (used by `/stats`)
 - mathgen/latexpretty.go: LaTeX pretty printing
   - Pretty - pretty printing to perform
     - `PNone` - none

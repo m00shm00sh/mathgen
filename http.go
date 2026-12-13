@@ -1,7 +1,7 @@
 /*
  * http.go - http frontend
  * Mathgen, Golang port.
- * Copyright (C) 2025 Andrey V.
+ * Copyright (C) 2025-2026 Andrey V.
  *
  * Adapted from mathgen.pl from mathgen (https://thatsmathematics.com/mathgen/).
  * Portions may be copyright (C) Nathaniel Eldredge.
@@ -28,6 +28,7 @@ import (
 	"github.com/joho/godotenv"
 
 	"github.com/m00shm00sh/mathgen/mathgen"
+	"github.com/m00shm00sh/mathgen/mathgen/latency"
 )
 
 func writePlaintext(s string, w http.ResponseWriter) {
@@ -96,24 +97,86 @@ func renderFactory(p mathgen.Product, m mathgen.OutputMode) func(http.ResponseWr
 		}
 		concurrentRenderCount.Add(1)
 		defer concurrentRenderCount.Add(-1)
-		if fh, e := d.GenerateOutput(); e != nil {
+		start := time.Now()
+		fh, e := d.GenerateOutput()
+		if e != nil {
 			write500(fmt.Errorf("render: %w", e), w)
 			return
-		} else {
-			w.Header().Set("Content-type", mode2mime[m])
-			w.WriteHeader(200)
-			io.Copy(w, fh) // ignore errors and don't bother logging bytes sent
-			completedRenderCount.Add(1)
 		}
+		w.Header().Set("Content-type", mode2mime[m])
+		w.WriteHeader(200)
+		io.Copy(w, fh) // ignore errors and don't bother logging bytes sent
+		completedRenderCount.Add(1)
+		recordRenderDuration(p, !d.CacheHit, time.Since(start), d.GeneratorBuildTime)
 	}
 }
 
+// durationWindowSize is how many recent samples each latency class retains.
+const durationWindowSize = 1024
+
+// productDurationT holds per-product render latencies, split by whether the
+// parsed generator had to be built during the request (cold) or came from the
+// cache (warm). cold_build isolates generator initialization from the render:
+// warm renders can still be skewed by TeX Live's own filesystem caching, which
+// is outside our control.
+type productDurationT struct {
+	Warm      latency.Summary `json:"warm"`
+	Cold      latency.Summary `json:"cold"`
+	ColdBuild latency.Summary `json:"cold_build"`
+}
+
+type productDurations struct {
+	warm      *latency.Window
+	cold      *latency.Window
+	coldBuild *latency.Window
+}
+
+func newProductDurations() *productDurations {
+	return &productDurations{
+		warm:      latency.NewWindow(durationWindowSize),
+		cold:      latency.NewWindow(durationWindowSize),
+		coldBuild: latency.NewWindow(durationWindowSize),
+	}
+}
+
+var productDurationStats = map[mathgen.Product]*productDurations{
+	mathgen.Blurb:   newProductDurations(),
+	mathgen.Article: newProductDurations(),
+	mathgen.Book:    newProductDurations(),
+}
+
+func recordRenderDuration(p mathgen.Product, cold bool, total, build time.Duration) {
+	pd, ok := productDurationStats[p]
+	if !ok {
+		return
+	}
+	if cold {
+		pd.cold.Add(total)
+		pd.coldBuild.Add(build)
+	} else {
+		pd.warm.Add(total)
+	}
+}
+
+func summarizeProductDurations() map[string]productDurationT {
+	durations := make(map[string]productDurationT, len(productDurationStats))
+	for p, pd := range productDurationStats {
+		durations[p.String()] = productDurationT{
+			Warm:      latency.Summarize(pd.warm),
+			Cold:      latency.Summarize(pd.cold),
+			ColdBuild: latency.Summarize(pd.coldBuild),
+		}
+	}
+	return durations
+}
+
 type statsT struct {
-	Concurrent  int32 `json:"concurrent"`
-	Completed   int32 `json:"completed"`
-	CacheHits   int64 `json:"cache_hits"`
-	CacheMisses int64 `json:"cache_misses"`
-	CacheEvicts int64 `json:"cache_evictions"`
+	Concurrent  int32                       `json:"concurrent"`
+	Completed   int32                       `json:"completed"`
+	CacheHits   int64                       `json:"cache_hits"`
+	CacheMisses int64                       `json:"cache_misses"`
+	CacheEvicts int64                       `json:"cache_evictions"`
+	Durations   map[string]productDurationT `json:"durations"`
 }
 
 func doStats(w http.ResponseWriter, r *http.Request) {
@@ -131,6 +194,7 @@ func doStats(w http.ResponseWriter, r *http.Request) {
 			CacheHits:   hits,
 			CacheMisses: misses,
 			CacheEvicts: evicts,
+			Durations:   summarizeProductDurations(),
 		}
 		writeJson(st, w)
 	default:
