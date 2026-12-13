@@ -1,7 +1,7 @@
 /*
  * driver.go - TeX driver and general file handler
  * Mathgen, Golang port.
- * Copyright (C) 2025 Andrey V.
+ * Copyright (C) 2025-2026 Andrey V.
  *
  * Adapted from mathgen.pl from mathgen (https://thatsmathematics.com/mathgen/).
  * Portions may be copyright (C) Nathaniel Eldredge.
@@ -103,18 +103,23 @@ func newGeneratorCache(ttl time.Duration) *generatorCache {
 	}
 }
 
-func (c *generatorCache) get(p Product, build func() *Generator) *Generator {
+// get returns the cached Generator for p and whether it was a hit. On a miss it
+// also returns how long build took, so callers can separate generator
+// initialization from render time.
+func (c *generatorCache) get(p Product, build func() *Generator) (*Generator, bool, time.Duration) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if entry, ok := c.items[p]; ok {
 		entry.lastUse = time.Now()
 		c.hits.Add(1)
-		return entry.gen
+		return entry.gen, true, 0
 	}
 	c.misses.Add(1)
+	start := time.Now()
 	gen := build()
+	buildTime := time.Since(start)
 	c.items[p] = &cacheEntry{product: p, gen: gen, lastUse: time.Now()}
-	return gen
+	return gen, false, buildTime
 }
 
 // reap runs forever, evicting entries idle longer than ttl every interval.
@@ -188,8 +193,8 @@ func productCacheInstance() *generatorCache {
 // On a cache miss the generator is rebuilt; on a hit the cached instance is
 // returned and its read timestamp refreshed. The cached *Generator is
 // read-only after construction, so it is safe to share across callers.
-func getGenerator(l *slog.Logger, v Verbosity, fs fs.FS, p Product) *Generator {
-	gen := productCacheInstance().get(p, func() *Generator {
+func getGenerator(l *slog.Logger, v Verbosity, fs fs.FS, p Product) (*Generator, bool, time.Duration) {
+	return productCacheInstance().get(p, func() *Generator {
 		b := NewGeneratorBuilder()
 		if l != nil {
 			b.Log = l
@@ -200,7 +205,6 @@ func getGenerator(l *slog.Logger, v Verbosity, fs fs.FS, p Product) *Generator {
 		b.InputFilename = "sci" + productStr[p] + ".in"
 		return b.Build()
 	})
-	return gen
 }
 
 // GeneratorCacheStats returns cache hits, misses, and evictions since creation.
@@ -248,6 +252,13 @@ type Driver struct {
 	OutputMode
 	Seed    int64
 	Authors []string
+	// CacheHit reports whether the most recent GenerateOutput call found the
+	// parsed generator in the product cache. False means it was built during
+	// that call.
+	CacheHit bool
+	// GeneratorBuildTime is how long the most recent GenerateOutput call spent
+	// building the parsed generator; zero when CacheHit is true.
+	GeneratorBuildTime time.Duration
 }
 
 func NewDriver() *Driver {
@@ -433,7 +444,9 @@ func (d *Driver) GenerateOutput() (io.Reader, error) {
 	if err = d.checkParams(); err != nil {
 		return nil, err
 	}
-	generator := getGenerator(d.Logger, d.Verbosity, d.FS, d.Product)
+	generator, cacheHit, buildTime := getGenerator(d.Logger, d.Verbosity, d.FS, d.Product)
+	d.CacheHit = cacheHit
+	d.GeneratorBuildTime = buildTime
 	if generator == nil {
 		return nil, engineError
 	}
